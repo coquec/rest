@@ -257,6 +257,44 @@ Any other TYPE will produce an \\='apikey: API-KEY\\=' header."
            `("apikey" . ,api-key)))))
 
 
+;; OpenAPI support to generate stub Emacs Lisp code for an API.
+
+(defun rest--parse-openapi (openapi buffer)
+  "Analise the result of parsing an OpenAPI document in OPENAPI and write
+the corresponding Elisp stub code in BUFFER."
+  nil)
+
+(cl-defun rest-parse-openapi (&key
+                              api-doc
+                              (format 'yaml)
+                              (buffer "*rest-api*"))
+  "Generate Elisp stub code for the OpenAPI description in API-DOC string.
+
+The FORMAT of the API-DOC string can be 'json or 'yaml.
+
+Leave the result in BUFFER."
+  (rest--parse-openapi
+   (cond ((eq format 'json)
+          (json-parse-string api-doc :array-type 'list))
+         ((eq format 'yaml)
+          (yaml-parse-string api-doc :sequence-type 'list))
+         (t
+          (error "Unknown OpenAPI format")))
+   elisp))
+
+(cl-defun rest-parse-openapi-file (&key
+                                   api-doc-file
+                                   (format nil)
+                                   (buffer nil))
+  "Generate Elisp stub code for the OpenAPI description in API-DOC-FILE.
+
+Use `rest-parse-openapi' to do the real work. FORMAT and BUFFER are as
+described there."
+  (rest-parse-openapi :api-doc (rest--read-file api-doc-file)
+                      :format format
+                      :buffer buffer))
+
+
 ;; Useful internal functions.
 
 (defun rest--replace-value (plist key value)
