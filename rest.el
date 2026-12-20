@@ -27,8 +27,7 @@
 
 ;;; Commentary:
 
-;; rest contains some simple functions to write elisp code that interacts with
-;; REST API endpoints.
+;; rest contains elisp code for interacting with REST API endpoints.
 
 ;;; Code:
 
@@ -153,8 +152,106 @@ except :success, :error, and :complete."
     result))
 
 
+;; Base class for REST APIs.
+
+(defclass rest-api ()
+  ((base-url
+    :initarg :base-url
+    :type string
+    :documentation
+    "URL for the REST API.  Must not end with a slash.")
+   (auth-header
+    :initarg :auth-header
+    :initform nil
+    :type (or null string)
+    :documentation
+    "Authentication header for the API calls.")
+   (rate-limit-amount
+    :initarg :rate-limit-amount
+    :initform nil
+    :type (or null number)
+    :documentation
+    "Maximum number of requests allowed in the RATE-LIMIT-PERIOD.")
+   (rate-limit-period
+    :initarg :rate-limit-period
+    :initform nil
+    :type (or null number)
+    :documentation
+    "Rate-limit period in seconds.")
+   (request-times
+    :initform nil
+    :documentation
+    "List of timestamps of recently started requests.  Newest are first.")
+   (request-queue
+    :initform nil
+    :documentation
+    "List of requests waiting to be started.")
+   (rate-limit-timer
+    :initform nil
+    :documentation
+    "Timer for scheduling queued requests."))
+  "Base class for REST APIs."
+  :abstract t)
+
+(cl-defmethod rest-api-endpoint ((api rest-api) endpoint &rest parameters)
+  "Return the URL for the ENDPOINT joining the value of the BASE-URL slot
+and the passed PARAMETERS."
+  (concat (oref api base-url)
+          endpoint
+          (when parameters
+            (concat "?" (mapconcat #'identity (remove nil parameters) "&")))))
+
+(cl-defmethod rest-api-available-slots ((api rest-api))
+  "Return the current number of requests that can be started."
+  (let ((now (float-time))
+        (times (oref api request-times)))
+
+    ;; Remove expired timestamps.
+    (oset api request-times
+          (cl-remove-if
+                 (lambda (time)
+                   (> (- now time) (oref api rate-limit-period)))
+                 times))
+
+    (- (oref api rate-limit-value) (length times))))
+
+(cl-defmethod rest-api-record-request ((api rest-api))
+  "Record the time of a request for API."
+  (push (float-time)
+        (oref api request-times)))
+
+(cl-defmethod rest-api-next-available-time ((api rest-api))
+  "Return when the next request can start, in seconds.
+
+Return nil if the request can be sent now.
+
+TODO: review this code.  I think it doesn't cover cases where
+the queue is not full."
+  (let ((times (oref api request-times)))
+    (when times
+      (+ (car (last times))
+         (oref api rate-limit-period)))))
+
+(cl-defmethod rest-api-dispatch ((api rest-api))
+  "Start queued requests considering rate limits."
+  (while (and (oref api request-queue)
+              (> (rest-api-rate-limit-available-slots api) 0)
+              (null (oref api concurrency-limit)))
+
+    ;; Remove the next queued request.
+    ;; Record its start time.
+    ;; Increment active-requests.
+    ;; Start the asynchronous HTTP request.
+    ;; Arrange for completion to decrement active-requests.
+    )
+
+  ;; If requests remain queued, schedule another dispatch.
+  )
+
+
 ;; Support functions useful for the users of the package.
 
+;;;###autoload
 (cl-defun rest-raw-to-buffer (&key
                               data
                               (buffer-name "*raw-results*")
@@ -169,6 +266,7 @@ leave it unformatted."
     (read-only-mode read-only-p)
     (display-buffer (current-buffer))))
 
+;;;###autoload
 (cl-defun rest-json-to-buffer (&key
                                data
                                (buffer-name "*json-results*")
@@ -185,6 +283,7 @@ format it as JSON."
     (read-only-mode read-only-p)
     (display-buffer (current-buffer))))
 
+;;;###autoload
 (cl-defun rest-multiple-results-to-buffer (&key
                                            results
                                            format-buffer
@@ -204,6 +303,7 @@ RESULTS."
                :buffer-name (format buffer-name-pattern count))
       (cl-incf count))))
 
+;;;###autoload
 (cl-defun rest-multiple-raw-to-buffer (&key
                                        results
                                        (buffer-name-pattern
@@ -217,6 +317,7 @@ RESULTS."
                                    :buffer-name-pattern buffer-name-pattern
                                    :read-only-p read-only-p))
 
+;;;###autoload
 (cl-defun rest-multiple-json-to-buffer (&key
                                         results
                                         (buffer-name-pattern
@@ -230,11 +331,13 @@ RESULTS."
                                    :buffer-name-pattern buffer-name-pattern
                                    :read-only-p read-only-p))
 
+;;;###autoload
 (cl-defun rest-multiple-show-error (results &allow-other-keys)
   "Display an error message when a multiple call fails."
   ;; TODO: provide useful information about the errors.
   (message "Some of the multiple calls failed."))
 
+;;;###autoload
 (cl-defun rest-show-error (&key error-thrown &allow-other-keys)
   "Write a message with the ERROR-THROWN."
   (message "Error: %S" error-thrown))
@@ -256,9 +359,28 @@ Any other TYPE will produce an \\='apikey: API-KEY\\=' header."
           (t
            `("apikey" . ,api-key)))))
 
+;;;###autoload
+(defun rest-to-string (value)
+  "Return VALUE (a string or a number) as a string."
+  (cond
+   ((stringp value) value)
+   ((numberp value) (number-to-string value))))
+
+;;;###autoload
+(cl-defun rest-build-param (name
+                            value)
+  "Return a encoded parameter for a GET call.
+
+When value is not nil, returns a string concatenating NAME with \"=\"
+and VALUE, which can be a string or a number."
+  (let ((url-param (rest-to-string value)))
+    (when url-param
+      (concat (url-hexify-string name) "=" (url-hexify-string url-param)))))
+
 
 ;; Useful internal functions.
 
+;;;###autoload
 (defun rest--replace-value (plist key value)
   "Replace the KEY and VALUE in PLIST if VALUE is not nil.
 
@@ -267,6 +389,7 @@ PLIST is not modified."
       (map-insert plist key value)
     plist))
 
+;;;###autoload
 (defun rest--replace-values (plist list-of-cons)
   "Replace each pair of key and value in LIST-OF-CONS in PLIST.
 
@@ -280,6 +403,7 @@ PLIST is not modified."
          (cdr list-of-cons)))
     plist))
 
+;;;###autoload
 (defun rest--remove-values (plist &rest keys)
   "Remove all the KEYS and its values from PLIST.
 
