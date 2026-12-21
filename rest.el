@@ -4,10 +4,9 @@
 
 ;; Author: Coque Couto <coque.couto at gmail.com>
 ;; Version: 0.3
-;; Package-Requires: ((emacs "24.4")
+;; Package-Requires: ((emacs "27.1")
 ;;                    (json)
 ;;                    (json-mode)
-;;                    (map)
 ;;                    (request))
 ;; Keywords: comm lisp tools
 ;; URL: https://github.com/coquec/emacs-rest
@@ -32,10 +31,16 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'eieio)
 (require 'json)
 (require 'json-mode)
-(require 'map)
 (require 'request)
+(require 'url-util)
+
+
+;; Global variables
+(defvar max-available-calls most-positive-fixnum
+  "Maximum number of available calls.")
 
 
 ;; Main functions.
@@ -70,8 +75,7 @@ return values can be used to make parallel calls with
                            ("Content-Type" . ,content-type)
                            (,(car auth-header) . ,(cdr auth-header))))))
     ;; Parameters' default values are not present in r.  We add them here.
-    (setq r (rest--replace-values r `((:accept . ,accept)
-                                      (:success . ,success)
+    (setq r (rest--replace-values r `((:success . ,success)
                                       (:error . ,error))))
     (let ((params-to-request
            `(,endpoint . ,(rest--remove-values
@@ -120,35 +124,36 @@ except :success, :error, and :complete."
         (error-p nil)
         (api-results nil)
         (result nil))
-    (dolist (entry parameters)
-      (push
-       (rest--remove-values
-        (apply #'rest-call
-               :dry-run dry-run
-               :sync nil
-               :success nil
-               :error nil
-               :complete (cl-function
-                          (lambda (&key
-                                   data
-                                   symbol-status
-                                   &allow-other-keys)
-                            (push `(,symbol-status . ,data) api-results)
-                            (setq error-p (or error-p
-                                              (not (eq symbol-status
-                                                       'success))))
-                            (when (= 0 (cl-decf counter))
-                              (if error-p
-                                  (funcall error :results api-results)
-                                (funcall success :results api-results)))))
-               (rest--replace-values
-                (rest--remove-values entry :sync :success :error)
-                `((:type . ,type)
-                  (:accept . ,accept)
-                  (:auth-header . ,auth-header)
-                  (:content-type . ,content-type))))
-        :sync :success :error :complete)
-       result))
+    (when (/= counter 0)
+      (dolist (entry parameters)
+        (push
+         (rest--remove-values
+          (apply #'rest-call
+                 :dry-run dry-run
+                 :sync nil
+                 :success nil
+                 :error nil
+                 :complete (cl-function
+                            (lambda (&key
+                                     data
+                                     symbol-status
+                                     &allow-other-keys)
+                              (push `(,symbol-status . ,data) api-results)
+                              (setq error-p (or error-p
+                                                (not (eq symbol-status
+                                                         'success))))
+                              (when (= 0 (cl-decf counter))
+                                (if error-p
+                                    (funcall error :results api-results)
+                                  (funcall success :results api-results)))))
+                 (rest--replace-values
+                  (rest--remove-values entry :sync :success :error)
+                  `((:type . ,type)
+                    (:accept . ,accept)
+                    (:auth-header . ,auth-header)
+                    (:content-type . ,content-type))))
+          :sync :success :error :complete)
+         result)))
     result))
 
 
@@ -156,64 +161,80 @@ except :success, :error, and :complete."
 
 (defclass rest-api ()
   ((base-url
-    :initarg :base-url
-    :type string
     :documentation
-    "URL for the REST API.  Must not end with a slash.")
+    "URL for the REST API.  Must not end with a slash."
+    :initarg :base-url
+    :type string)
    (auth-header
+    :documentation
+    "Authentication header for the API calls as a (HEADER-NAME . VALUE) pair."
     :initarg :auth-header
     :initform nil
-    :type (or null string)
-    :documentation
-    "Authentication header for the API calls.")
+    :type (or null cons))
    (rate-limit-amount
+    :documentation
+    "Maximum number of requests allowed in the RATE-LIMIT-PERIOD."
     :initarg :rate-limit-amount
     :initform nil
-    :type (or null number)
-    :documentation
-    "Maximum number of requests allowed in the RATE-LIMIT-PERIOD.")
+    :type (or null (integer 1 *)))
    (rate-limit-period
+    :documentation
+    "Rate-limit period in seconds."
     :initarg :rate-limit-period
     :initform nil
-    :type (or null number)
-    :documentation
-    "Rate-limit period in seconds.")
+    :type (or null (> number 0)))
    (request-times
-    :initform nil
     :documentation
-    "List of timestamps of recently started requests.  Newest are first.")
+    "List of timestamps of recently started requests.  Newest are first."
+    :initform nil)
    (request-queue
-    :initform nil
     :documentation
-    "List of requests waiting to be started.")
-   (rate-limit-timer
-    :initform nil
+    "List of requests waiting to start."
+    :initform nil)
+   (endpoint-results
     :documentation
-    "Timer for scheduling queued requests."))
-  "Base class for REST APIs."
-  :abstract t)
+    "List of results from calling endpoints, with (status . data) elements."
+    :initform nil)
+   (dispatch-timer
+    :documentation
+    "Timer for scheduling queued requests."
+    :initform nil))
+  "Base class for REST APIs.")
 
 (cl-defmethod rest-api-endpoint ((api rest-api) endpoint &rest parameters)
-  "Return the URL for the ENDPOINT joining the value of the BASE-URL slot
-and the passed PARAMETERS."
+  "Return the URL for an API endpoint.
+
+Join the value of the BASE-URL slot and the passed PARAMETERS build with
+`rest-build-param'.
+
+BASE-URL must not end with a slash, and ENDPOINT should start with one."
   (concat (oref api base-url)
           endpoint
           (when parameters
             (concat "?" (mapconcat #'identity (remove nil parameters) "&")))))
 
 (cl-defmethod rest-api-available-slots ((api rest-api))
-  "Return the current number of requests that can be started."
-  (let ((now (float-time))
-        (times (oref api request-times)))
+  "Return the current number of requests that can be started for API."
+  (let ((amount (oref api rate-limit-amount))
+        (period (oref api rate-limit-period)))
+    (cond
+     ((and (null amount) (null period))
+      max-available-calls)
+     ((and amount period)
+      (let ((now (float-time))
+            (period (oref api rate-limit-period)))
 
-    ;; Remove expired timestamps.
-    (oset api request-times
-          (cl-remove-if
-                 (lambda (time)
-                   (> (- now time) (oref api rate-limit-period)))
-                 times))
+        ;; Forget the requests that started before the current period.
+        (oset api request-times
+              (cl-remove-if
+               (lambda (time)
+                 (>= (- now time) period))
+               (oref api request-times)))
 
-    (- (oref api rate-limit-value) (length times))))
+        (max 0 (- (oref api rate-limit-amount)
+                  (length (oref api request-times))))))
+     (t
+      (error "Both rate-limit-amount and rate-limit-period must be set")))))
 
 (cl-defmethod rest-api-record-request ((api rest-api))
   "Record the time of a request for API."
@@ -221,32 +242,106 @@ and the passed PARAMETERS."
         (oref api request-times)))
 
 (cl-defmethod rest-api-next-available-time ((api rest-api))
-  "Return when the next request can start, in seconds.
+  "Return seconds until another API request can start, or nil for no wait."
+  (when (= (rest-api-available-slots api) 0)
+    (max 0 (- (+ (car (last (oref api request-times)))
+                 (oref api rate-limit-period))
+              (float-time)))))
 
-Return nil if the request can be sent now.
+(cl-defmethod rest-api-call-completed ((api rest-api)
+                                       symbol-status
+                                       data)
+  "Store the results of an API call and dispatch pending ones.
 
-TODO: review this code.  I think it doesn't cover cases where
-the queue is not full."
-  (let ((times (oref api request-times)))
-    (when times
-      (+ (car (last times))
-         (oref api rate-limit-period)))))
+SYMBOL-STATUS hold the code of the return status from the API call.
+
+DATA is the resulting information from the API call."
+  (push (cons symbol-status data) (oref api endpoint-results))
+  (rest-api-dispatch api))
+
+(cl-defmethod rest-api-send-request ((api rest-api))
+  "Send the next request in the API queue.
+
+Send the next request in the queue, record its start time and arrange
+for completion."
+  (let ((request-args (pop (oref api request-queue))))
+    (condition-case err
+        (prog1
+            (apply #'rest-call
+                   :complete (cl-function
+                              (lambda (&key
+                                       data
+                                       symbol-status
+                                       &allow-other-keys)
+                                (rest-api-call-completed api
+                                                         symbol-status
+                                                         data)))
+                   request-args)
+          (rest-api-record-request api)))
+    (error
+     (rest-api-call-completed api 'error err))))
+
+(cl-defmethod rest-api-schedule-dispatch ((api rest-api))
+  "Schedule the next dispatch for the API.
+
+The next dispatch is scheduled only when none is already scheduled and
+there are pending calls"
+  (let ((delay (rest-api-next-available-time api)))
+    (when (and delay
+               (length (oref api request-queue)))
+      (unless (timerp (oref api dispatch-timer))
+        (oset api dispatch-timer
+              (run-at-time delay nil
+                           #'rest-api-dispatch api))))))
 
 (cl-defmethod rest-api-dispatch ((api rest-api))
-  "Start queued requests considering rate limits."
+  "Send queued requests considering rate limits of the API."
+  ;; Clear the timer.
+  (when (timerp (oref api dispatch-timer))
+    (cancel-timer (oref api dispatch-timer))
+    (oset api dispatch-timer nil))
+
+  ;; Send the maximum number of requests possible.
   (while (and (oref api request-queue)
-              (> (rest-api-rate-limit-available-slots api) 0)
-              (null (oref api concurrency-limit)))
+              (> (rest-api-available-slots api) 0))
+    (rest-api-send-request api))
 
-    ;; Remove the next queued request.
-    ;; Record its start time.
-    ;; Increment active-requests.
-    ;; Start the asynchronous HTTP request.
-    ;; Arrange for completion to decrement active-requests.
-    )
+  ;; Schedule next send.
+  (rest-api-schedule-dispatch api))
 
-  ;; If requests remain queued, schedule another dispatch.
-  )
+(cl-defmethod rest-api-call ((api rest-api)
+                             &rest r
+                             &key
+                             endpoint
+                             (accept "*/*")
+                             content-type
+                             &allow-other-keys)
+  "Queue the parameters for `rest-call'  and call the API dispatch.
+
+ENDPOINT, ACCEPT, and CONTENT-TYPE are described in `rest-call'.
+
+R holds all the parameters, including the named ones."
+  (oset api request-queue
+        (append
+         (oref api request-queue)
+         (list
+          (rest--remove-values
+           (apply #'rest-call
+                  :sync nil
+                  :dry-run t
+                  :success nil
+                  :error nil
+                  :complete nil
+                  (rest--replace-values
+                   (rest--remove-values r
+                                        :sync
+                                        :success
+                                        :error
+                                        :complete
+                                        :dry-run)
+                   `((:auth-header . ,(oref api auth-header)))))
+           :sync :success :error :complete))))
+  (rest-api-dispatch api))
 
 
 ;; Support functions useful for the users of the package.
@@ -257,8 +352,9 @@ the queue is not full."
                               (buffer-name "*raw-results*")
                               (read-only-p t)
                               &allow-other-keys)
-  "Delete the contents of the buffer BUFFER-NAME, paste DATA into it, and
-leave it unformatted."
+  "Delete the contents of BUFFER-NAME and paste DATA into it.
+
+The buffer is not formatted in any way."
   (with-current-buffer (get-buffer-create buffer-name)
     (read-only-mode -1)
     (erase-buffer)
@@ -272,8 +368,9 @@ leave it unformatted."
                                (buffer-name "*json-results*")
                                (read-only-p t)
                                &allow-other-keys)
-  "Delete the contents of the buffer BUFFER-NAME, paste DATA into it, and
-format it as JSON."
+  "Delete the contents of BUFFER-NAME and paste JSON DATA into it.
+
+The buffer is formatted as JSON."
   (with-current-buffer (get-buffer-create buffer-name)
     (read-only-mode -1)
     (erase-buffer)
@@ -310,8 +407,9 @@ RESULTS."
                                         "*raw-results-%03d*")
                                        (read-only-p t)
                                        &allow-other-keys)
-  "Call `rest-raw-to-buffer' for all the entries in RESULTS, using
-`rest-multiple-resuts-to-buffer'."
+  "Call `rest-raw-to-buffer' for all the entries in RESULTS.
+
+It uses `rest-multiple-resuts-to-buffer'."
   (rest-multiple-results-to-buffer :results results
                                    :format-buffer #'rest-raw-to-buffer
                                    :buffer-name-pattern buffer-name-pattern
@@ -324,15 +422,16 @@ RESULTS."
                                          "*json-results-%03d*")
                                         (read-only-p t)
                                         &allow-other-keys)
-  "Call `rest-json-to-buffer' for all the entries in RESULTS, using
-`rest-multiple-resuts-to-buffer'."
+  "Call `rest-json-to-buffer' for all the entries in RESULTS.
+
+It uses `rest-multiple-resuts-to-buffer'."
   (rest-multiple-results-to-buffer :results results
                                    :format-buffer #'rest-json-to-buffer
                                    :buffer-name-pattern buffer-name-pattern
                                    :read-only-p read-only-p))
 
 ;;;###autoload
-(cl-defun rest-multiple-show-error (results &allow-other-keys)
+(cl-defun rest-multiple-show-error (&key results &allow-other-keys)
   "Display an error message when a multiple call fails."
   ;; TODO: provide useful information about the errors.
   (message "Some of the multiple calls failed."))
@@ -361,10 +460,11 @@ Any other TYPE will produce an \\='apikey: API-KEY\\=' header."
 
 ;;;###autoload
 (defun rest-to-string (value)
-  "Return VALUE (a string or a number) as a string."
+  "Return VALUE (a string, a number, or a boolean) as a string."
   (cond
    ((stringp value) value)
-   ((numberp value) (number-to-string value))))
+   ((numberp value) (number-to-string value))
+   ((eq value t) "true")))
 
 ;;;###autoload
 (cl-defun rest-build-param (name
@@ -414,5 +514,4 @@ PLIST is not modified."
     result))
 
 (provide 'rest)
-
-;;; rest ends here
+;;; rest.el ends here
